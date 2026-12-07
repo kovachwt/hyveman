@@ -98,7 +98,8 @@ The WebAuthn **user handle is per-user** (`users.webauthn_user_handle`).
   stored handle; `ExcludeCredentials` = that user's existing keys.
 
 **`CompleteRegistrationAsync`** re-validates the relevant gate (S8), verifies
-attestation, then **in one transaction**:
+attestation, then commits **in one transaction** (`IUserEnrollmentUnit`, a
+`BEGIN IMMEDIATE` unit like the agent-side registration unit — M3):
 
 - setup → create first `users` row + passkey + (auto) session;
 - invite → create `users` row (final name supplied by invitee) + passkey +

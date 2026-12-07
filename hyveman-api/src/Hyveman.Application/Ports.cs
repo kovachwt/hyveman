@@ -418,6 +418,67 @@ public interface ICeremonyStore
     Task CleanupExpiredAsync(DateTimeOffset now, CancellationToken ct);
 }
 
+/// <summary>Status of an atomic enrollment attempt (IUserEnrollmentUnit).</summary>
+public enum UserEnrollmentStatus
+{
+    Ok,
+
+    /// <summary>Invite mode: the invite is unknown, revoked, consumed or
+    /// expired, or its id no longer matches the ceremony's invite (re-checked
+    /// at commit time; SECURITY-REVIEW 2026-08-14 M3).</summary>
+    InviteInvalid,
+
+    /// <summary>Setup mode: the users table is no longer empty (re-checked at
+    /// commit time; SECURITY-REVIEW 2026-08-14 L3).</summary>
+    SetupClosed,
+
+    /// <summary>Requested username already exists (users.name UNIQUE).</summary>
+    NameTaken,
+
+    /// <summary>Credential id is already enrolled (passkeys.credential_id
+    /// UNIQUE — the exclude-credentials check's race-free backstop).</summary>
+    CredentialExists,
+
+    /// <summary>Authenticated mode: the target user is missing or disabled.</summary>
+    UserInvalid,
+}
+
+/// <summary>Outcome of an enrollment-unit attempt. On Ok, UserId is the user
+/// the passkey was enrolled under; UserCreated is true when the ceremony
+/// materialized a new account (setup/invite) and the caller should mint the
+/// auto-login session.</summary>
+public sealed record UserEnrollmentResult(
+    UserEnrollmentStatus Status,
+    string? UserId = null,
+    bool UserCreated = false);
+
+/// <summary>Request for IUserEnrollmentUnit. Mode is the ceremony context
+/// mode ("setup" | "invite" | "user"). Invite mode requires the ceremony's
+/// InviteId plus the raw InviteToken presented at verify (both re-checked);
+/// setup/invite carry NewUser (the row to create); user mode carries the
+/// authoritative session ExistingUserId. Passkey is the verified credential
+/// to enroll.</summary>
+public sealed record UserEnrollmentRequest(
+    string Mode,
+    string? InviteId,
+    string? InviteToken,
+    UserRecord? NewUser,
+    string? ExistingUserId,
+    PasskeyRecord Passkey);
+
+/// <summary>Atomic user/passkey enrollment unit (API.md §8.1), the WebAuthn
+/// counterpart of IRegistrationUnit: re-validates the ceremony gate (invite
+/// validity, setup emptiness, target user) and performs user creation,
+/// passkey insert and guarded invite consumption in one BEGIN IMMEDIATE
+/// transaction, so two concurrent verifies of the same invite can never both
+/// create accounts (SECURITY-REVIEW 2026-08-14 M3) and setup cannot race
+/// into two first users (L3). Audit rows and session creation are the
+/// caller's job, after the commit.</summary>
+public interface IUserEnrollmentUnit
+{
+    Task<UserEnrollmentResult> ExecuteAsync(UserEnrollmentRequest request, DateTimeOffset now, CancellationToken ct);
+}
+
 public interface ISettingsStore
 {
     Task<string?> GetAsync(string key, CancellationToken ct);

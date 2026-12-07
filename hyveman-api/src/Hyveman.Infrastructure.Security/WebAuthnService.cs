@@ -19,8 +19,9 @@ namespace Hyveman.Infrastructure.Security;
 /// Registration has three modes, dispatched by context:
 ///  - setup: no users exist; requires the trusted network (first-run wizard);
 ///  - invite: a valid single-use invite token, no session (self-service
-///    account creation); the invite is re-validated at verify (S8) and
-///    consumed atomically with user+passkey creation;
+///    account creation); the invite is re-validated at verify (S8) and the
+///    user + passkey creation and invite consumption commit atomically via
+///    <see cref="IUserEnrollmentUnit"/> (SECURITY-REVIEW 2026-08-14 M3);
 ///  - authenticated: the session user registers another of their own keys.
 ///
 /// The WebAuthn user handle is per-user (users.webauthn_user_handle), not the
@@ -33,6 +34,7 @@ public sealed class WebAuthnService(
     ISessionStore sessions,
     IUserStore users,
     IInvitationStore invitations,
+    IUserEnrollmentUnit enrollmentUnit,
     IAuditStore audit,
     IClock clock,
     Func<string?, bool> isTrustedNetwork,
@@ -247,44 +249,39 @@ public sealed class WebAuthnService(
         }
 
         var now = clock.UtcNow;
-        var newUser = false;
 
-        // New account (setup/invite): create the user row. A username
-        // collision fails here — the invite is NOT consumed, so the invitee
-        // can retry with a different name.
+        // Friendly pre-checks (the enrollment unit re-checks both inside its
+        // transaction, so these only shape the error message): a username
+        // collision fails the whole ceremony without consuming the invite.
+        string? name = null;
         if (userId is null)
         {
-            var name = NormalizeUsername(envelope.Username);
+            name = NormalizeUsername(envelope.Username);
             if (await users.GetByNameAsync(name, ct) is not null)
                 throw new ValidationProblemException(new Dictionary<string, List<string>>
                 {
                     ["username"] = [$"The name '{name}' is already taken."],
                 });
-            var user = new UserRecord(
+        }
+
+        // New account (setup/invite): build the user row to create. The row
+        // is only materialized by the enrollment unit's transaction below.
+        UserRecord? newUserRow = null;
+        if (userId is null)
+        {
+            newUserRow = new UserRecord(
                 Id: "usr_" + RandomHex(18),
-                Name: name,
+                Name: name!,
                 DisplayName: string.IsNullOrWhiteSpace(envelope.DisplayName) ? null : envelope.DisplayName.Trim(),
                 WebAuthnUserHandle: context.PendingUserHandle!,
                 Disabled: false,
                 Created: now,
                 CreatedBy: context.Mode == "invite" ? await InvitingUserIdAsync(context.InviteId!, ct) : "setup");
-            await users.CreateAsync(user, ct);
-            userId = user.Id;
-            newUser = true;
-            try
-            {
-                await audit.RecordAsync(user.CreatedBy ?? "setup", "user.created", "user", user.Id,
-                    $"{{\"name\":\"{user.Name}\"}}", now, ct);
-            }
-            catch (Exception ex)
-            {
-                log.LogWarning(ex, "Failed to audit user.created for {userId}", user.Id);
-            }
         }
 
         var passkey = new PasskeyRecord(
             Id: "pk_" + RandomHex(16),
-            UserId: userId,
+            UserId: userId ?? newUserRow!.Id,
             Name: string.IsNullOrWhiteSpace(envelope.Name)
                 ? (context.IntendedName ?? "default")
                 : envelope.Name.Trim(),
@@ -294,36 +291,59 @@ public sealed class WebAuthnService(
             Created: now,
             LastUsed: null);
 
-        // Best-effort compensation: if a step below fails after the user row
-        // was created (new account only), remove it so the invite stays usable
-        // and no orphan account lingers.
-        async Task RollbackUserAsync()
+        // Atomic commit (SECURITY-REVIEW 2026-08-14 M3): user creation,
+        // passkey insert and invite consumption run as one BEGIN IMMEDIATE
+        // transaction (IUserEnrollmentUnit — the WebAuthn counterpart of the
+        // registration unit), with every ceremony gate re-checked inside it.
+        // Two concurrent verifies of the same invite serialize there: one
+        // commits, the other fails — one invite cannot create two accounts,
+        // and the setup gate cannot race into two first users (L3).
+        var enrollment = await enrollmentUnit.ExecuteAsync(new UserEnrollmentRequest(
+            context.Mode, context.InviteId, envelope.InviteToken, newUserRow, userId, passkey), now, ct);
+        switch (enrollment.Status)
         {
-            if (newUser) await users.DeleteAsync(userId!, ct);
+            case UserEnrollmentStatus.Ok:
+                userId = enrollment.UserId;
+                break;
+            case UserEnrollmentStatus.InviteInvalid:
+                throw new ValidationProblemException(new Dictionary<string, List<string>>
+                {
+                    ["inviteToken"] = ["Invitation is invalid, expired or already used."],
+                });
+            case UserEnrollmentStatus.SetupClosed:
+                throw new ValidationProblemException(new Dictionary<string, List<string>>
+                {
+                    ["auth"] = ["First-run setup is no longer permitted (users exist or untrusted network)."],
+                });
+            case UserEnrollmentStatus.NameTaken:
+                throw new ValidationProblemException(new Dictionary<string, List<string>>
+                {
+                    ["username"] = [$"The name '{name}' is already taken."],
+                });
+            case UserEnrollmentStatus.CredentialExists:
+                throw new ValidationProblemException(new Dictionary<string, List<string>>
+                {
+                    ["attestation"] = ["This passkey is already enrolled."],
+                });
+            case UserEnrollmentStatus.UserInvalid:
+                throw new ValidationProblemException(new Dictionary<string, List<string>>
+                {
+                    ["auth"] = ["Unknown or disabled account."],
+                });
+            default:
+                throw new InvalidOperationException($"unexpected enrollment status '{enrollment.Status}'");
         }
-        try
-        {
-            await passkeys.AddAsync(passkey, ct);
-        }
-        catch (Exception)
-        {
-            await RollbackUserAsync();
-            throw;
-        }
-        try
-        {
-            if (context.Mode == "invite")
-                await invitations.MarkConsumedAsync(context.InviteId!, now, ct);
-        }
-        catch (Exception)
-        {
-            try { await passkeys.RemoveAsync(passkey.Id, ct); } catch { /* best effort */ }
-            await RollbackUserAsync();
-            throw;
-        }
+        var newUser = enrollment.UserCreated;
 
+        // Audit rows are written after the commit (as in RegistrationService):
+        // a failure here surfaces as a 500 but never leaves a half-enrolled
+        // account — the transaction already made user+passkey+consumption
+        // all-or-nothing.
         try
         {
+            if (newUser)
+                await audit.RecordAsync(newUserRow!.CreatedBy ?? "setup", "user.created", "user", userId,
+                    $"{{\"name\":\"{newUserRow.Name}\"}}", now, ct);
             await audit.RecordAsync((await users.GetAsync(userId, ct))?.Name ?? userId, "passkey.registered",
                 "passkey", passkey.Id, null, now, ct);
             if (context.Mode == "invite")

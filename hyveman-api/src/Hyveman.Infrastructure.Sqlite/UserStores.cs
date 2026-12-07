@@ -143,3 +143,154 @@ public sealed class InvitationStore(SqliteDb db) : IInvitationStore
         StoreHelpers.Parse((string)r.created), StoreHelpers.ParseOpt((string?)r.expires_at),
         StoreHelpers.ParseOpt((string?)r.consumed_at), StoreHelpers.ToLong(r.revoked) == 1);
 }
+
+/// <summary>Atomic user/passkey enrollment (API.md §8.1, SECURITY-REVIEW
+/// 2026-08-14 M3/L3): the ceremony-gate re-checks (invite validity by raw
+/// token + ceremony-bound id, users-table emptiness, target user), user
+/// creation, passkey insert and invite consumption run in one BEGIN
+/// IMMEDIATE transaction — the same pattern as <see cref="RegistrationUnit"/>.
+/// SQLite serializes writers on the immediate lock, so two concurrent
+/// verifies of the same invite serialize: the first consumes it, the second
+/// sees consumed_at set and fails — one invite cannot create two accounts.</summary>
+public sealed class UserEnrollmentUnit(SqliteDb db) : IUserEnrollmentUnit
+{
+    public async Task<UserEnrollmentResult> ExecuteAsync(UserEnrollmentRequest request, DateTimeOffset now,
+        CancellationToken ct)
+    {
+        using var conn = StoreHelpers.Open(db);
+        await conn.ExecuteAsync(new CommandDefinition("BEGIN IMMEDIATE", cancellationToken: ct));
+        try
+        {
+            // Username uniqueness was pre-checked by the caller for a friendly
+            // error; this transaction-local re-check (before any insert)
+            // closes the TOCTOU window — users.name UNIQUE remains the
+            // physical backstop.
+            if (request.NewUser is not null)
+            {
+                var nameTaken = await conn.QuerySingleOrDefaultAsync(new CommandDefinition(
+                    "SELECT 1 FROM users WHERE name = @Name", new { request.NewUser.Name },
+                    cancellationToken: ct));
+                if (nameTaken is not null)
+                    return await FailAsync(conn, new(UserEnrollmentStatus.NameTaken), ct);
+            }
+
+            string userId;
+            bool userCreated;
+
+            switch (request.Mode)
+            {
+                case "setup":
+                {
+                    // Setup gate re-checked atomically (L3): a concurrent setup
+                    // that already committed closes the window here.
+                    var userCount = await conn.ExecuteScalarAsync<long>(new CommandDefinition(
+                        "SELECT COUNT(*) FROM users", cancellationToken: ct));
+                    if (userCount != 0)
+                        return await FailAsync(conn, new(UserEnrollmentStatus.SetupClosed), ct);
+                    await InsertUserAsync(conn, request.NewUser!, ct);
+                    userId = request.NewUser!.Id;
+                    userCreated = true;
+                    break;
+                }
+                case "invite":
+                {
+                    // Invite re-validation at commit time (S8 + M3): the raw
+                    // token must hash to a row that is neither revoked,
+                    // consumed nor expired, and whose id matches the invite
+                    // the ceremony was begun with.
+                    var hash = StoreHelpers.HashToken(request.InviteToken ?? "");
+                    var invite = await conn.QuerySingleOrDefaultAsync(new CommandDefinition(
+                        "SELECT id, revoked, expires_at, consumed_at FROM invitations WHERE token_hash = @hash",
+                        new { hash }, cancellationToken: ct));
+                    if (invite is null
+                        || (string)invite.id != request.InviteId
+                        || StoreHelpers.ToLong(invite.revoked) == 1
+                        || StoreHelpers.ParseOpt((string?)invite.consumed_at) is not null
+                        || (StoreHelpers.ParseOpt((string?)invite.expires_at) is { } expiry && expiry <= now))
+                        return await FailAsync(conn, new(UserEnrollmentStatus.InviteInvalid), ct);
+
+                    await InsertUserAsync(conn, request.NewUser!, ct);
+                    userId = request.NewUser!.Id;
+                    userCreated = true;
+
+                    // Consume inside the same transaction; the guard makes the
+                    // single-use property explicit even if the check above
+                    // were ever loosened (M3: the return value is honored).
+                    var consumed = await conn.ExecuteAsync(new CommandDefinition(
+                        "UPDATE invitations SET consumed_at = @At WHERE id = @Id AND consumed_at IS NULL",
+                        new { Id = request.InviteId, At = StoreHelpers.Fmt(now) }, cancellationToken: ct));
+                    if (consumed == 0)
+                        return await FailAsync(conn, new(UserEnrollmentStatus.InviteInvalid), ct);
+                    break;
+                }
+                case "user":
+                {
+                    // Authenticated add: the session user must still exist and
+                    // be enabled at commit time.
+                    var row = await conn.QuerySingleOrDefaultAsync(new CommandDefinition(
+                        "SELECT id, disabled FROM users WHERE id = @id", new { id = request.ExistingUserId },
+                        cancellationToken: ct));
+                    if (row is null || StoreHelpers.ToLong(row.disabled) == 1)
+                        return await FailAsync(conn, new(UserEnrollmentStatus.UserInvalid), ct);
+                    userId = (string)row.id;
+                    userCreated = false;
+                    break;
+                }
+                default:
+                    throw new InvalidOperationException($"unknown enrollment mode '{request.Mode}'");
+            }
+
+            // Race-free re-check of the exclude-credentials pass that ran
+            // during attestation verification (passkeys.credential_id UNIQUE
+            // remains the physical backstop).
+            var credentialExists = await conn.QuerySingleOrDefaultAsync(new CommandDefinition(
+                "SELECT 1 FROM passkeys WHERE credential_id = @CredentialId",
+                new { request.Passkey.CredentialId }, cancellationToken: ct));
+            if (credentialExists is not null)
+                return await FailAsync(conn, new(UserEnrollmentStatus.CredentialExists), ct);
+
+            await InsertPasskeyAsync(conn, request.Passkey with { UserId = userId }, ct);
+
+            await conn.ExecuteAsync(new CommandDefinition("COMMIT", cancellationToken: ct));
+            return new UserEnrollmentResult(UserEnrollmentStatus.Ok, userId, userCreated);
+        }
+        catch
+        {
+            try { await conn.ExecuteAsync(new CommandDefinition("ROLLBACK", cancellationToken: ct)); }
+            catch { /* the connection may already be broken; the original error wins */ }
+            throw;
+        }
+    }
+
+    private static async Task InsertUserAsync(Microsoft.Data.Sqlite.SqliteConnection conn, UserRecord user,
+        CancellationToken ct)
+    {
+        await conn.ExecuteAsync(new CommandDefinition("""
+            INSERT INTO users(id, name, display_name, webauthn_user_handle, disabled, created, created_by)
+            VALUES (@Id, @Name, @DisplayName, @Handle, @Disabled, @Created, @CreatedBy)
+            """, new
+        {
+            user.Id, user.Name, user.DisplayName, Handle = user.WebAuthnUserHandle,
+            Disabled = user.Disabled ? 1 : 0, Created = StoreHelpers.Fmt(user.Created), user.CreatedBy,
+        }, cancellationToken: ct));
+    }
+
+    private static async Task InsertPasskeyAsync(Microsoft.Data.Sqlite.SqliteConnection conn, PasskeyRecord p,
+        CancellationToken ct)
+    {
+        await conn.ExecuteAsync(new CommandDefinition("""
+            INSERT INTO passkeys(id, user_id, name, credential_id, public_key, sign_count, created)
+            VALUES (@Id, @UserId, @Name, @CredentialId, @PublicKey, @SignCount, @Created)
+            """, new
+        {
+            p.Id, p.UserId, p.Name, p.CredentialId, p.PublicKey, p.SignCount, Created = StoreHelpers.Fmt(p.Created),
+        }, cancellationToken: ct));
+    }
+
+    private static async Task<UserEnrollmentResult> FailAsync(
+        Microsoft.Data.Sqlite.SqliteConnection conn, UserEnrollmentResult result, CancellationToken ct)
+    {
+        await conn.ExecuteAsync(new CommandDefinition("ROLLBACK", cancellationToken: ct));
+        return result;
+    }
+}

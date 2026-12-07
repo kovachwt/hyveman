@@ -746,9 +746,13 @@ context at `/api/v1/auth/passkeys/register/options`:
 - **setup** — no `users` row exists; requires the trusted network. Verify
   creates the first user + passkey and issues a session.
 - **invite** — request body carries `inviteToken`; the invite must be valid
-  (not consumed/revoked/expired). Verify **re-validates the invite** (S8),
-  atomically creates the user + passkey, consumes the invite and issues a
-  session. A username collision fails without consuming the invite.
+  (not consumed/revoked/expired). Verify **re-validates the invite** (S8)
+  and commits user creation, passkey insert and guarded invite consumption
+  as one `BEGIN IMMEDIATE` transaction (`IUserEnrollmentUnit`, the WebAuthn
+  counterpart of the §6.2 registration unit), so one invite can never
+  create two accounts even under concurrent verifies
+  (SECURITY-REVIEW 2026-08-14 M3), then issues a session. A username
+  collision fails without consuming the invite.
 - **authenticated** — the session user registers another of their own keys;
   the session user id from the claims is authoritative at verify.
 

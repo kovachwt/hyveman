@@ -73,6 +73,24 @@ machinery already exists in `RateLimiterRegistry`).
 
 ### M3. Invitation consumption is not atomic — one invite can create multiple accounts
 
+**Status: fixed 2026-08-14.** New `IUserEnrollmentUnit` (Application port,
+`UserEnrollmentUnit` SQLite implementation) performs the ceremony-gate
+re-checks (invite validity by raw token **and** ceremony-bound invite id,
+username availability, credential-id uniqueness), user creation, passkey
+insert and the guarded invite consumption as one `BEGIN IMMEDIATE`
+transaction — the same pattern as `RegistrationUnit`, which the fix
+recommendation pointed at. `CompleteRegistrationAsync` now commits through
+the unit; the best-effort compensation block is gone, and audit rows plus
+session creation happen after the commit (as in `RegistrationService`).
+Moving the setup-mode users-empty check into the same transaction also
+closes L3. Regression tests `UserEnrollmentUnit_ParallelSameInvite_OnlyOneAccount`
+(M3) and `UserEnrollmentUnit_ParallelSetup_OnlyOneFirstUser` (L3) in
+`Hyveman.Infrastructure.Tests`; gate coverage in
+`UserEnrollmentUnit_InviteGates_RecheckedAtCommit`. API.md §8.1 and
+MULTI-USER.md §5 updated; SECURITY-AUDIT.md's multi-user addendum annotated
+(its "before the commit transaction" claim is now true — it was not when
+written).
+
 `hyveman-api/src/Hyveman.Infrastructure.Security/WebAuthnService.cs`
 (`CompleteRegistrationAsync`)
 
@@ -85,7 +103,8 @@ ignored. Two concurrent verifies with the same `inv_` token can both pass
 inside `BEGIN IMMEDIATE`.
 
 **Fix:** at minimum, check the `MarkConsumedAsync` return value and roll
-back; better, reuse the immediate-transaction unit pattern.
+back; better, reuse the immediate-transaction unit pattern. (The latter was
+implemented.)
 
 ---
 
@@ -255,7 +274,8 @@ committed secrets) — decent cross-validation of the clean surface.
   describes invite re-validation happening "before the commit transaction
   that creates the user + passkey" — **no such transaction exists in the
   current code** (separate statements with best-effort compensation only),
-  so that note overstated the control even when written.
+  so that note overstated the control even when written. (Fixed since; the
+  transaction now exists — see M3 above.)
 - **L2** — audit-log detail_json built by string interpolation of
   attacker-influenced hostname (registration path).
 - **L3** — setup-mode TOCTOU race on the users-empty check (distinct from
@@ -299,7 +319,7 @@ Merging both lists, the priority order for open work:
    starvation → log loss.
 3. **M1 / S3** — Redfish credential exfiltration via absolute links
    (**fixed 2026-08-14**, see M1 above).
-4. **M3** (new) — invite atomicity; also correct the audit-doc description.
+4. **M3** (new, **fixed 2026-08-14**) — invite atomicity; also correct the audit-doc description.
 5. **S5, S7, L1/S4** — fail-closed config/cookie/CIDR fixes (small).
 6. **L2, L5/D24.7, L6/D19, L7** — integrity and DoS hardening.
 7. **S6, L8, S9, D17, D20, D24.11** — remaining hardening backlog.

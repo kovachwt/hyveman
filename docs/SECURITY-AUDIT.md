@@ -39,7 +39,12 @@ picture stays current:
 
 - **S8 generalized to invites:** the invite token is re-validated inside
   `CompleteRegistrationAsync` (not consumed/revoked/expired) before the
-  commit transaction that creates the user + passkey. The first-run setup
+  commit transaction that creates the user + passkey. *(Correction,
+  2026-08-14: when this was written the "commit transaction" did not exist —
+  the steps were separate statements with best-effort compensation only, so
+  this overstated the control; see SECURITY-REVIEW-2026-08-14.md M3. The
+  `IUserEnrollmentUnit` `BEGIN IMMEDIATE` transaction added by that fix now
+  makes the sentence true as written.)* The first-run setup
   gate is re-checked at verify too (users empty **and** trusted network).
 - **Setup gate is now `users`-based:** the wizard opens only when the `users`
   table is empty; the migration seeds the bootstrap user only when there were

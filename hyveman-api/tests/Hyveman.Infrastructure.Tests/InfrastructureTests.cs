@@ -830,6 +830,165 @@ public class SqliteIntegrationTests : IDisposable
         Assert.Equal(1, await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM sources"));       // UNIQUE(kind, name)
         Assert.Equal(1, await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM tokens"));         // exactly one agt_ token minted
     }
+
+    // ── user/passkey enrollment unit (SECURITY-REVIEW 2026-08-14 M3/L3) ────
+
+    private static UserRecord NewUser(string name, string id = "usr_test") => new(
+        id, name, null, "AAAAAAAAAAAAAAAAAAAAAA==", false, DateTimeOffset.UtcNow, null);
+
+    private static PasskeyRecord NewPasskey(string userId, string credentialId, string id = "pk_test") => new(
+        id, userId, "test-key", credentialId, "AQAB", 0, DateTimeOffset.UtcNow, null);
+
+    [Fact]
+    public async Task UserEnrollmentUnit_InviteGates_RecheckedAtCommit()
+    {
+        var invites = new InvitationStore(_db);
+        var unit = new UserEnrollmentUnit(_db);
+        var now = DateTimeOffset.UtcNow;
+        var ct = CancellationToken.None;
+
+        // Happy path: user + passkey created, invite consumed, all-or-nothing.
+        var (id, raw) = await invites.CreateAsync(null, null, TimeSpan.FromHours(1), now, ct);
+        var user = NewUser("invitee-one");
+        var ok = await unit.ExecuteAsync(new("invite", id, raw, user, null, NewPasskey(user.Id, "cred-1")), now, ct);
+        Assert.Equal(UserEnrollmentStatus.Ok, ok.Status);
+        Assert.True(ok.UserCreated);
+        Assert.Equal(user.Id, ok.UserId);
+        Assert.NotNull((await invites.LookupAsync(raw, ct))!.ConsumedAt);
+
+        // Replay of the same invite → InviteInvalid, no second account.
+        Assert.Equal(UserEnrollmentStatus.InviteInvalid,
+            (await unit.ExecuteAsync(new("invite", id, raw, NewUser("invitee-one-b"), null,
+                NewPasskey("usr_b", "cred-2", "pk_b")), now, ct)).Status);
+
+        // Revoked invite → InviteInvalid.
+        var (id2, raw2) = await invites.CreateAsync(null, null, TimeSpan.FromHours(1), now, ct);
+        await invites.RevokeAsync(id2, ct);
+        Assert.Equal(UserEnrollmentStatus.InviteInvalid,
+            (await unit.ExecuteAsync(new("invite", id2, raw2, NewUser("invitee-two"), null,
+                NewPasskey("usr_c", "cred-3", "pk_c")), now, ct)).Status);
+
+        // Expired invite → InviteInvalid.
+        var (id3, raw3) = await invites.CreateAsync(null, null, TimeSpan.FromMinutes(-1), now, ct);
+        Assert.Equal(UserEnrollmentStatus.InviteInvalid,
+            (await unit.ExecuteAsync(new("invite", id3, raw3, NewUser("invitee-three"), null,
+                NewPasskey("usr_d", "cred-4", "pk_d")), now, ct)).Status);
+
+        // Ceremony-bound id mismatch: token hashes to a different invite than
+        // the one the ceremony was begun with → InviteInvalid (S8 binding).
+        var (id4, raw4) = await invites.CreateAsync(null, null, TimeSpan.FromHours(1), now, ct);
+        Assert.Equal(UserEnrollmentStatus.InviteInvalid,
+            (await unit.ExecuteAsync(new("invite", id3, raw4, NewUser("invitee-four"), null,
+                NewPasskey("usr_e", "cred-5", "pk_e")), now, ct)).Status);
+
+        // Username collision → NameTaken and the invite is NOT consumed
+        // (MULTI-USER.md §5: retry with a different name must succeed).
+        var (id5, raw5) = await invites.CreateAsync(null, null, TimeSpan.FromHours(1), now, ct);
+        Assert.Equal(UserEnrollmentStatus.NameTaken,
+            (await unit.ExecuteAsync(new("invite", id5, raw5, NewUser("invitee-one", "usr_5a"), null,
+                NewPasskey("usr_5a", "cred-6", "pk_f")), now, ct)).Status);
+        Assert.Null((await invites.LookupAsync(raw5, ct))!.ConsumedAt);
+        Assert.Equal(UserEnrollmentStatus.Ok,
+            (await unit.ExecuteAsync(new("invite", id5, raw5, NewUser("invitee-five", "usr_5"), null,
+                NewPasskey("usr_5", "cred-7", "pk_g")), now, ct)).Status);
+
+        // Duplicate credential id → CredentialExists (backstop for the
+        // exclude-credentials / unique-credential callback pass).
+        var (id6, raw6) = await invites.CreateAsync(null, null, TimeSpan.FromHours(1), now, ct);
+        Assert.Equal(UserEnrollmentStatus.CredentialExists,
+            (await unit.ExecuteAsync(new("invite", id6, raw6, NewUser("invitee-six", "usr_6"), null,
+                NewPasskey("usr_6", "cred-1", "pk_h")), now, ct)).Status);
+        // A failed unit left nothing behind: no user, invite still valid.
+        Assert.Null((await invites.LookupAsync(raw6, ct))!.ConsumedAt);
+        using (var conn = _db.Open())
+            Assert.Equal(2, await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM users"));
+    }
+
+    [Fact]
+    public async Task UserEnrollmentUnit_AuthenticatedAdd_Guards()
+    {
+        var users = new UserStore(_db);
+        var unit = new UserEnrollmentUnit(_db);
+        var now = DateTimeOffset.UtcNow;
+        var ct = CancellationToken.None;
+
+        var alice = await users.CreateAsync(NewUser("alice", "usr_alice"), ct);
+
+        // Missing user → UserInvalid.
+        Assert.Equal(UserEnrollmentStatus.UserInvalid,
+            (await unit.ExecuteAsync(new("user", null, null, null, "usr_nope",
+                NewPasskey("usr_nope", "cred-a")), now, ct)).Status);
+
+        // Disabled user → UserInvalid.
+        await users.SetDisabledAsync(alice.Id, true, ct);
+        Assert.Equal(UserEnrollmentStatus.UserInvalid,
+            (await unit.ExecuteAsync(new("user", null, null, null, alice.Id,
+                NewPasskey(alice.Id, "cred-a")), now, ct)).Status);
+
+        // Enabled user → Ok, no user created, passkey enrolled under them.
+        await users.SetDisabledAsync(alice.Id, false, ct);
+        var ok = await unit.ExecuteAsync(new("user", null, null, null, alice.Id,
+            NewPasskey("usr_other", "cred-a", "pk_alice_key")), now, ct);
+        Assert.Equal(UserEnrollmentStatus.Ok, ok.Status);
+        Assert.False(ok.UserCreated);
+        Assert.Equal(alice.Id, ok.UserId);
+        var passkeys = new PasskeyStore(_db);
+        var enrolled = await passkeys.GetAsync("pk_alice_key", ct);
+        Assert.NotNull(enrolled);
+        Assert.Equal(alice.Id, enrolled!.UserId); // authoritative user wins over the request's passkey row
+    }
+
+    /// <summary>M3 regression: two (four) concurrent verifies of the same
+    /// invite serialize inside the BEGIN IMMEDIATE transaction — exactly one
+    /// account is created, the losers observe the consumed flag.</summary>
+    [Fact]
+    public async Task UserEnrollmentUnit_ParallelSameInvite_OnlyOneAccount()
+    {
+        var invites = new InvitationStore(_db);
+        var unit = new UserEnrollmentUnit(_db);
+        var now = DateTimeOffset.UtcNow;
+        var ct = CancellationToken.None;
+
+        var (id, raw) = await invites.CreateAsync(null, null, TimeSpan.FromHours(1), now, ct);
+        var results = await Task.WhenAll(
+            unit.ExecuteAsync(new("invite", id, raw, NewUser("racer-1", "usr_r1"), null, NewPasskey("usr_r1", "cred-r1", "pk_r1")), now, ct),
+            unit.ExecuteAsync(new("invite", id, raw, NewUser("racer-2", "usr_r2"), null, NewPasskey("usr_r2", "cred-r2", "pk_r2")), now, ct),
+            unit.ExecuteAsync(new("invite", id, raw, NewUser("racer-3", "usr_r3"), null, NewPasskey("usr_r3", "cred-r3", "pk_r3")), now, ct),
+            unit.ExecuteAsync(new("invite", id, raw, NewUser("racer-4", "usr_r4"), null, NewPasskey("usr_r4", "cred-r4", "pk_r4")), now, ct));
+
+        Assert.Equal(1, results.Count(r => r.Status == UserEnrollmentStatus.Ok));
+        Assert.Equal(3, results.Count(r => r.Status == UserEnrollmentStatus.InviteInvalid));
+        Assert.NotNull((await invites.LookupAsync(raw, ct))!.ConsumedAt);
+        using var conn = _db.Open();
+        Assert.Equal(1, await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM users"));
+        Assert.Equal(1, await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM passkeys"));
+    }
+
+    /// <summary>L3 regression: concurrent first-run setups serialize on the
+    /// users-empty check — only one first user is ever created.</summary>
+    [Fact]
+    public async Task UserEnrollmentUnit_ParallelSetup_OnlyOneFirstUser()
+    {
+        var unit = new UserEnrollmentUnit(_db);
+        var now = DateTimeOffset.UtcNow;
+        var ct = CancellationToken.None;
+
+        var results = await Task.WhenAll(
+            unit.ExecuteAsync(new("setup", null, null, NewUser("admin-1", "usr_s1"), null, NewPasskey("usr_s1", "cred-s1", "pk_s1")), now, ct),
+            unit.ExecuteAsync(new("setup", null, null, NewUser("admin-2", "usr_s2"), null, NewPasskey("usr_s2", "cred-s2", "pk_s2")), now, ct),
+            unit.ExecuteAsync(new("setup", null, null, NewUser("admin-3", "usr_s3"), null, NewPasskey("usr_s3", "cred-s3", "pk_s3")), now, ct));
+
+        Assert.Equal(1, results.Count(r => r.Status == UserEnrollmentStatus.Ok));
+        Assert.Equal(2, results.Count(r => r.Status == UserEnrollmentStatus.SetupClosed));
+        using var conn = _db.Open();
+        Assert.Equal(1, await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM users"));
+        Assert.Equal(1, await conn.ExecuteScalarAsync<int>("SELECT COUNT(*) FROM passkeys"));
+
+        // After a first user exists, setup is closed for good.
+        Assert.Equal(UserEnrollmentStatus.SetupClosed,
+            (await unit.ExecuteAsync(new("setup", null, null, NewUser("admin-4", "usr_s4"), null,
+                NewPasskey("usr_s4", "cred-s4", "pk_s4")), now, ct)).Status);
+    }
 }
 
 public class RedfishNormalizationTests
