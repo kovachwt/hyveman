@@ -789,6 +789,125 @@ public class AlertEvaluatorTests
     }
 
     [Fact]
+    public async Task LogonRule_LiveEvent_CarriesItsTime_NotMarkedDelayed()
+    {
+        // LogonItem occurs at 2024-08-07T15:00:00Z; evaluated 30s later.
+        var (eval, rules, alerts, _, _) = Build(DateTimeOffset.Parse("2024-08-07T15:00:30Z"));
+        rules.Rules.Add(new RuleRecord("r1", "human logon", RuleTypes.Logon,
+            """{"outcome":"success"}""", "info", 0, null, true, DateTimeOffset.MinValue, DateTimeOffset.MinValue));
+
+        await eval.OnLogonEventsAsync("src_1", [LogonItem("admin", 4624, "2")], CancellationToken.None);
+
+        var alert = Assert.Single(alerts.Alerts);
+        Assert.Equal("Successful logon: admin", alert.Title);
+        Assert.Equal("admin on HOST01 (logon type 2) at 2024-08-07 15:00:00Z", alert.Detail);
+    }
+
+    [Fact]
+    public async Task LogonRule_BacklogReplay_IsMarkedDelayed()
+    {
+        // Regression: an agent draining days of spooled events after a server
+        // outage produced "Successful logon" notifications indistinguishable
+        // from a logon happening now.
+        var (eval, rules, alerts, _, _) = Build(DateTimeOffset.Parse("2024-08-10T07:31:00Z"));
+        rules.Rules.Add(new RuleRecord("r1", "human logon", RuleTypes.Logon,
+            """{"outcome":"success"}""", "info", 0, null, true, DateTimeOffset.MinValue, DateTimeOffset.MinValue));
+
+        await eval.OnLogonEventsAsync("src_1", [LogonItem("admin", 4624, "2")], CancellationToken.None);
+
+        var alert = Assert.Single(alerts.Alerts);
+        Assert.Equal("Successful logon: admin (delayed)", alert.Title);
+        Assert.Equal("admin on HOST01 (logon type 2) at 2024-08-07 15:00:00Z, received 2d 16h late", alert.Detail);
+    }
+
+    [Fact]
+    public async Task EventRule_BacklogReplay_IsMarkedDelayed()
+    {
+        var (eval, rules, alerts, _, _) = Build(DateTimeOffset.Parse("2024-08-07T17:12:00Z"));
+        rules.Rules.Add(new RuleRecord("r1", "6008", RuleTypes.Event,
+            """{"channel":"System","eventIds":[6008]}""", "warning", 0, null, true, DateTimeOffset.MinValue, DateTimeOffset.MinValue));
+        var item = EventItem("System", 6008, 2, "unexpected shutdown") with { Time = DateTimeOffset.Parse("2024-08-07T15:00:00Z") };
+
+        await eval.OnEventsAcceptedAsync("src_1", [item], CancellationToken.None);
+
+        var alert = Assert.Single(alerts.Alerts);
+        Assert.Equal("Event 6008 on System (delayed)", alert.Title);
+        Assert.Equal("unexpected shutdown (at 2024-08-07 15:00:00Z, received 2h 12m late)", alert.Detail);
+    }
+
+    private static ServerDiskStatus Disk(long freeGiB, long needGiB, long totalGiB = 100)
+        => new("/data", totalGiB << 30, freeGiB << 30, needGiB << 30);
+
+    [Fact]
+    public async Task ServerDiskRule_FiresOnLowPercentOrNoBackupRoom_ResolvesWhenBothClear()
+    {
+        var now = DateTimeOffset.Parse("2024-08-07T15:00:00Z");
+        var (eval, rules, alerts, outbox, _) = Build(now);
+        rules.Rules.Add(new RuleRecord("r1", "server disk", RuleTypes.ServerDisk,
+            """{"minFreePct":10}""", "critical", 0, null, true, now, now));
+        rules.Channels["r1"] = ["ch_tg"];
+
+        // Plenty of room: nothing.
+        await eval.OnServerDiskAsync(Disk(freeGiB: 40, needGiB: 14), now, CancellationToken.None);
+        Assert.Empty(alerts.Alerts);
+
+        // Below 10%: fires once (host-less), notifies, does not re-fire per tick.
+        await eval.OnServerDiskAsync(Disk(freeGiB: 8, needGiB: 5), now, CancellationToken.None);
+        await eval.OnServerDiskAsync(Disk(freeGiB: 7, needGiB: 5), now.AddMinutes(5), CancellationToken.None);
+        var low = Assert.Single(alerts.Alerts);
+        Assert.Null(low.HostId);
+        Assert.Equal("Server disk space low", low.Title);
+        Assert.Contains("below the 10% threshold", low.Detail);
+        Assert.Single(outbox.Enqueued);
+
+        // Both conditions clear: resolves.
+        await eval.OnServerDiskAsync(Disk(freeGiB: 40, needGiB: 14), now.AddMinutes(10), CancellationToken.None);
+        Assert.Equal(AlertStatuses.Resolved, alerts.Alerts.Single().Status);
+
+        // Above the percentage but the next backup would not fit: fires again.
+        await eval.OnServerDiskAsync(Disk(freeGiB: 12, needGiB: 14), now.AddMinutes(15), CancellationToken.None);
+        var noRoom = alerts.Alerts.Single(a => a.Status != AlertStatuses.Resolved);
+        Assert.Contains("the next backup needs 14.0 GiB", noRoom.Detail);
+        Assert.DoesNotContain("threshold", noRoom.Detail);
+    }
+
+    private sealed class FixedDisk(DiskSpaceInfo space) : IDiskSpaceProbe
+    {
+        public DiskSpaceInfo? Probe(string path) => space;
+    }
+
+    private sealed class FixedNeedBackups(long need) : IBackupStore
+    {
+        public Task<BackupResult> CreateSnapshotAsync(DateTimeOffset now, CancellationToken ct) => throw new NotSupportedException();
+        public Task<IReadOnlyList<BackupInfo>> ListAsync(CancellationToken ct) => Task.FromResult<IReadOnlyList<BackupInfo>>([]);
+        public Task PruneAsync(DateTimeOffset now, CancellationToken ct) => Task.CompletedTask;
+        public long RequiredSnapshotBytes() => need;
+    }
+
+    [Fact]
+    public async Task ServerDiskMonitor_SkipsTicksWhileABackupRuns()
+    {
+        // Mid-backup the snapshot being written eats the free space the next
+        // snapshot is measured against; that must not page anyone.
+        var now = DateTimeOffset.Parse("2024-08-07T15:00:00Z");
+        var (eval, rules, alerts, _, _) = Build(now);
+        rules.Rules.Add(new RuleRecord("r1", "server disk", RuleTypes.ServerDisk,
+            """{"minFreePct":10}""", "critical", 0, null, true, now, now));
+        var activity = new BackupActivity();
+        var monitor = new ServerDiskMonitor(new FixedDisk(new DiskSpaceInfo(100L << 30, 12L << 30)),
+            new FixedNeedBackups(14L << 30), eval, new FixedClock(now), activity, "/data");
+
+        using (activity.Begin())
+        {
+            await monitor.RunOnceAsync(CancellationToken.None);
+            Assert.Empty(alerts.Alerts);
+        }
+
+        await monitor.RunOnceAsync(CancellationToken.None);
+        Assert.Contains("the next backup needs 14.0 GiB", Assert.Single(alerts.Alerts).Detail);
+    }
+
+    [Fact]
     public async Task LogonRule_LogonTypesAndLockout_Scope()
     {
         var now = DateTimeOffset.Parse("2024-08-07T15:00:00Z");
@@ -1100,6 +1219,7 @@ public class TelemetryServiceTests
         }
         public Task AutoResolveDueAsync(DateTimeOffset at, CancellationToken ct) => Task.CompletedTask;
         public Task ReconcileAsync(CancellationToken ct) => Task.CompletedTask;
+        public Task OnServerDiskAsync(ServerDiskStatus status, DateTimeOffset at, CancellationToken ct) => Task.CompletedTask;
     }
 
     [Fact]

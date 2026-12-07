@@ -449,9 +449,71 @@ public interface IMaintenanceWindowStore
 /// <summary>VACUUM INTO snapshot backups + retention ladder (API.md §9.5).</summary>
 public interface IBackupStore
 {
+    /// <summary>Writes a snapshot. Refuses up front (Ok=false, nothing
+    /// written) when the backup volume has less free space than
+    /// RequiredSnapshotBytes; a snapshot that fails mid-write is deleted, so
+    /// a truncated file never lands in the backup directory.</summary>
     Task<BackupResult> CreateSnapshotAsync(DateTimeOffset now, CancellationToken ct);
     Task<IReadOnlyList<BackupInfo>> ListAsync(CancellationToken ct);
+
+    /// <summary>Deletes incomplete snapshots and orphaned journals, applies
+    /// the 7/4/12 ladder over complete snapshots only, then deletes the
+    /// oldest complete snapshots until the next snapshot fits with one extra
+    /// margin to spare (RequiredSnapshotBytes + margin free). The newest
+    /// complete snapshot is never deleted.</summary>
     Task PruneAsync(DateTimeOffset now, CancellationToken ct);
+
+    /// <summary>Free space a new snapshot needs on the backup volume: the
+    /// live database + WAL size plus a safety margin.</summary>
+    long RequiredSnapshotBytes();
+}
+
+/// <summary>Size and free space of the volume holding a path.</summary>
+public sealed record DiskSpaceInfo(long TotalBytes, long FreeBytes);
+
+/// <summary>Process-wide "a backup run is in progress" flag (API.md §9.6).
+/// While prune → snapshot → prune runs, the snapshot being written consumes
+/// the very free space the next snapshot is measured against, so the server
+/// disk monitor skips those ticks instead of raising a false alarm.
+/// Registered as a singleton.</summary>
+public sealed class BackupActivity
+{
+    private int _running;
+
+    public bool InProgress => Volatile.Read(ref _running) > 0;
+
+    public IDisposable Begin()
+    {
+        Interlocked.Increment(ref _running);
+        return new Scope(this);
+    }
+
+    private sealed class Scope(BackupActivity owner) : IDisposable
+    {
+        private int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                Interlocked.Decrement(ref owner._running);
+        }
+    }
+}
+
+/// <summary>The server data volume as evaluated by server_disk rules:
+/// Path is the data directory, SnapshotNeedBytes the free space the next
+/// backup snapshot needs (IBackupStore.RequiredSnapshotBytes).</summary>
+public sealed record ServerDiskStatus(string Path, long TotalBytes, long FreeBytes, long SnapshotNeedBytes)
+{
+    public double FreePct => TotalBytes > 0 ? FreeBytes * 100.0 / TotalBytes : 0;
+}
+
+/// <summary>Filesystem free-space probe (a seam so backup sizing and the
+/// server disk monitor are testable). Returns null when the volume cannot
+/// be inspected.</summary>
+public interface IDiskSpaceProbe
+{
+    DiskSpaceInfo? Probe(string path);
 }
 
 /// <summary>Vendor-neutral hardware provider boundary (API.md §9.1).</summary>
@@ -518,6 +580,13 @@ public interface IAlertEvaluator
     /// durable stores; called periodically by a background service.</summary>
     Task AutoResolveDueAsync(DateTimeOffset at, CancellationToken ct);
     Task ReconcileAsync(CancellationToken ct);
+
+    /// <summary>Server disk-rule evaluation (DESIGN §4.4 type 9): fires
+    /// server_disk rules when the data volume's free space drops below the
+    /// rule's percentage or below what the next backup snapshot needs;
+    /// resolves when both clear. Threshold-style; called by the
+    /// ServerDiskMonitor.</summary>
+    Task OnServerDiskAsync(ServerDiskStatus status, DateTimeOffset at, CancellationToken ct);
 }
 
 /// <summary>Credentials table access for the vault (the AES-GCM wrapping lives
@@ -579,6 +648,10 @@ public interface INotificationSender
 /// <summary>Retention/backup maintenance job (API.md §9.5).</summary>
 public interface IMaintenanceJob
 {
+    /// <summary>Retention, cleanup and (when due) backup, each step isolated
+    /// so one failing step never skips the others. True when the backup step
+    /// was due and completed.</summary>
+    Task<bool> RunTickAsync(DateTimeOffset now, bool backupDue, CancellationToken ct);
     Task RunRetentionAsync(DateTimeOffset now, CancellationToken ct);
     Task RunBackupAsync(DateTimeOffset now, CancellationToken ct);
     Task RunCleanupAsync(DateTimeOffset now, CancellationToken ct);

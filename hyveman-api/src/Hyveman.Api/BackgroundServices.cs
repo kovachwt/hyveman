@@ -191,6 +191,35 @@ public sealed class HeartbeatMonitorService(
     }
 }
 
+/// <summary>Server disk monitor (API.md §9.6): evaluates server_disk rules
+/// against the data volume's free space every few minutes.</summary>
+public sealed class ServerDiskMonitorService(
+    IServiceScopeFactory scopes,
+    TimeSpan interval,
+    ILogger<ServerDiskMonitorService> log) : BackgroundService
+{
+    protected override async Task ExecuteAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                using var scope = scopes.CreateScope();
+                await scope.ServiceProvider.GetRequiredService<ServerDiskMonitor>().RunOnceAsync(ct);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                log.LogError(ex, "Server disk monitor tick failed");
+            }
+            try { await Task.Delay(interval, ct); } catch (OperationCanceledException) { break; }
+        }
+    }
+}
+
 /// <summary>Alert auto-resolve (API.md §9.3): periodically resolves live
 /// alerts whose rule has an auto-resolve timeout and whose last occurrence is
 /// older than the window (event/logon rules are fire-and-forget — the timeout
@@ -324,13 +353,11 @@ public sealed class MaintenanceService(
                 using var scope = scopes.CreateScope();
                 var job = scope.ServiceProvider.GetRequiredService<IMaintenanceJob>();
                 var now = DateTimeOffset.UtcNow;
-                await job.RunRetentionAsync(now, ct);
-                await job.RunCleanupAsync(now, ct);
-                if (now.Day != lastBackupDay)
-                {
-                    await job.RunBackupAsync(now, ct);
+                // Steps are isolated inside the job: a failing retention or
+                // cleanup step (e.g. a full volume) no longer skips the
+                // backup step, whose prune is what frees space again.
+                if (await job.RunTickAsync(now, backupDue: now.Day != lastBackupDay, ct))
                     lastBackupDay = now.Day;
-                }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {

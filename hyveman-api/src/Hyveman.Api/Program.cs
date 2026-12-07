@@ -104,8 +104,11 @@ public partial class Program
         builder.Services.AddScoped<ISettingsStore, SettingsStore>();
         builder.Services.AddScoped<ISavedSearchStore, SavedSearchStore>();
         builder.Services.AddScoped<IMaintenanceWindowStore, MaintenanceWindowStore>();
+        builder.Services.AddSingleton<IDiskSpaceProbe, SystemDiskSpaceProbe>();
+        builder.Services.AddSingleton<BackupActivity>();
         builder.Services.AddScoped<IBackupStore>(sp => new BackupStore(
-            sp.GetRequiredService<SqliteDb>(), sp.GetRequiredService<HyvemanOptions>().BackupDirectory));
+            sp.GetRequiredService<SqliteDb>(), sp.GetRequiredService<HyvemanOptions>().BackupDirectory,
+            sp.GetRequiredService<IDiskSpaceProbe>()));
 
         // ── Vault, services, providers ────────────────────────────────────
         builder.Services.AddScoped<ICredentialVault>(sp => new CredentialVault(
@@ -120,6 +123,13 @@ public partial class Program
         builder.Services.AddScoped<TelemetryService>();
         builder.Services.AddScoped<IAlertEvaluator, AlertEvaluatorService>();
         builder.Services.AddScoped<HeartbeatMonitor>();
+        builder.Services.AddScoped(sp => new ServerDiskMonitor(
+            sp.GetRequiredService<IDiskSpaceProbe>(),
+            sp.GetRequiredService<IBackupStore>(),
+            sp.GetRequiredService<IAlertEvaluator>(),
+            sp.GetRequiredService<IClock>(),
+            sp.GetRequiredService<BackupActivity>(),
+            sp.GetRequiredService<HyvemanOptions>().DataDirectory));
         builder.Services.AddScoped<OverviewService>();
         builder.Services.AddScoped<HostsService>();
         builder.Services.AddScoped<EventsService>();
@@ -184,12 +194,17 @@ public partial class Program
             sp.GetRequiredService<IServiceScopeFactory>(),
             TimeSpan.FromSeconds(30),
             sp.GetRequiredService<ILogger<HeartbeatMonitorService>>()));
+        builder.Services.AddSingleton(sp => new ServerDiskMonitorService(
+            sp.GetRequiredService<IServiceScopeFactory>(),
+            TimeSpan.FromMinutes(5),
+            sp.GetRequiredService<ILogger<ServerDiskMonitorService>>()));
         builder.Services.AddSingleton<AlertReconciliationService>();
         builder.Services.AddSingleton<AlertAutoResolveService>();
         builder.Services.AddSingleton<NotificationDispatchService>();
         builder.Services.AddSingleton<MaintenanceService>();
         builder.Services.AddHostedService(sp => sp.GetRequiredService<HardwarePollingService>());
         builder.Services.AddHostedService(sp => sp.GetRequiredService<HeartbeatMonitorService>());
+        builder.Services.AddHostedService(sp => sp.GetRequiredService<ServerDiskMonitorService>());
         builder.Services.AddHostedService(sp => sp.GetRequiredService<AlertReconciliationService>());
         builder.Services.AddHostedService(sp => sp.GetRequiredService<AlertAutoResolveService>());
         builder.Services.AddHostedService(sp => sp.GetRequiredService<NotificationDispatchService>());

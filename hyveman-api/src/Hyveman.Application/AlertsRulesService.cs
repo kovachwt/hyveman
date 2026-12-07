@@ -243,6 +243,11 @@ public sealed class RulesService(IRuleStore store, INotificationChannelStore cha
                         && !new[] { "gt", "gte", "lt", "lte", "eq" }.Contains(cmp.GetString()))
                         errors["match.comparator"] = ["comparator must be gt, gte, lt, lte or eq."];
                     break;
+                case RuleTypes.ServerDisk:
+                    if (m.GetValueOrDefault("minFreePct") is not JsonElement { ValueKind: JsonValueKind.Number } pct
+                        || pct.GetDouble() is <= 0 or >= 100)
+                        errors["match.minFreePct"] = ["minFreePct (a percentage between 0 and 100) is required for server_disk rules."];
+                    break;
                 case RuleTypes.Logon:
                     var outcome = m.GetValueOrDefault("outcome") switch
                     {

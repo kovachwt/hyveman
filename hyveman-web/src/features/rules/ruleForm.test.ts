@@ -313,3 +313,31 @@ describe('ruleSummary (human-readable)', () => {
     expect(ruleSummary({ type: 'logon', match: { outcome: 'success' } })).toBe('Logon: Successful logon for any user');
   });
 });
+
+describe('server_disk rules', () => {
+  it('builds { minFreePct } and never carries a source-kind scope', () => {
+    const values = ruleFormSchema.parse({
+      ...base,
+      name: 'Server disk',
+      type: 'server_disk',
+      minFreePct: 15,
+      sourceKinds: ['windows-agent'],
+    });
+    expect(ruleFormToMatch(values)).toEqual({ minFreePct: 15 });
+  });
+
+  it('rejects a percentage outside (0, 100)', () => {
+    for (const minFreePct of ['', 0, 100, 150] as const) {
+      const r = ruleFormSchema.safeParse({ ...base, name: 'x', type: 'server_disk', minFreePct });
+      expect(r.success).toBe(false);
+      if (!r.success) expect(r.error.issues.some((i) => i.path[0] === 'minFreePct')).toBe(true);
+    }
+  });
+
+  it('round-trips the seeded rule and defaults a missing value to 10', () => {
+    const seeded = { id: 'rul_seed_server_disk', name: 'Server disk space', type: 'server_disk', match: { minFreePct: 10 }, severity: 'critical', cooldownS: 3600, enabled: true, channelIds: [] };
+    expect(ruleToForm(seeded).minFreePct).toBe(10);
+    expect(ruleToForm({ ...seeded, match: {} }).minFreePct).toBe(10);
+    expect(ruleSummary(seeded)).toBe('Server disk: under 10% free, or no room for the next backup');
+  });
+});

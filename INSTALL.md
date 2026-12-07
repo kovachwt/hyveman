@@ -408,7 +408,12 @@ green health; event log records arrive as they occur.
 - **Backups:** back up the whole API data directory **including `vault.key`**
   — they are a unit (lost key = unrecoverable credentials). The API also
   writes daily `VACUUM INTO` snapshots into `{data}\backup\` (7 daily /
-  4 weekly / 12 monthly) — copy that folder off-box.
+  4 weekly / 12 monthly) — copy that folder off-box. Each snapshot is
+  roughly the size of the live database and needs that much free space to
+  be written: on a volume too small for the full ladder the API keeps fewer
+  (oldest dropped first, newest always kept) rather than filling the disk.
+  The seeded **Server disk space** rule alerts before the volume runs out —
+  make sure it is routed to a notification channel.
 - **Diagnostics:** the repo's `tools/` (see `tools/README.md`) ships two
   .NET 10 helpers that work against any server data dir:
   `tools/query-db.ps1 -DataDir {data-dir}` peeks at the SQLite DB (tables,

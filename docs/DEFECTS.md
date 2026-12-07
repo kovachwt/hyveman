@@ -865,8 +865,14 @@ returning; the retry helper should signal success rather than own the lifetime.
    cache. Shared cache changes locking to table-level and surfaces
    `SQLITE_LOCKED`, which `busy_timeout` does **not** retry — a documented
    pitfall with WAL and concurrent writers, and this process has five background
-   services plus ingest. Not observed failing; recommend dropping to the default
-   private cache.
+   services plus ingest. Recommend dropping to the default private cache.
+   **Observed 2026-12-07:** the nightly `VACUUM INTO` backup ran on the shared
+   cache, which serializes every other connection behind it — all ingest reads
+   and writes waited for the whole ~10 min copy of a 13 GB database, agents
+   timed out (500s) and "Agent silent" alerts fired. Fixed for the backup
+   (`SqliteDb.OpenPrivate`, a dedicated private-cache connection); any other
+   long statement on the shared pool (e.g. a heavy search) can still stall
+   ingest the same way until the pool itself goes private.
 7. **Rate-limiter keys are never evicted.** `RateLimiterRegistry._limiters`
    grows one entry per source/IP forever. Bounded-growth DoS; add expiry.
 8. **CIDR parse accepts out-of-range prefixes.** `TrustedNetwork.Parse` does not

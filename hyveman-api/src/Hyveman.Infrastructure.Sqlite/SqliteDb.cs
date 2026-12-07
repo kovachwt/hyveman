@@ -24,9 +24,24 @@ public sealed class SqliteDb
         }.ToString();
     }
 
-    public SqliteConnection Open()
+    public SqliteConnection Open() => OpenWith(_connectionString);
+
+    /// <summary>A dedicated, non-pooled, private-cache connection for long
+    /// reads such as the VACUUM INTO snapshot. The pooled connections above
+    /// share one cache, and shared-cache locking is table-level: a read that
+    /// runs for minutes blocks every writer in the process until it ends
+    /// (observed: ingest stalled for the whole nightly backup and agents were
+    /// reported silent; DEFECTS.md #6). A private connection gets plain WAL
+    /// semantics instead — readers never block writers.</summary>
+    public SqliteConnection OpenPrivate() => OpenWith(new SqliteConnectionStringBuilder(_connectionString)
     {
-        var conn = new SqliteConnection(_connectionString);
+        Cache = SqliteCacheMode.Private,
+        Pooling = false,
+    }.ToString());
+
+    private SqliteConnection OpenWith(string connectionString)
+    {
+        var conn = new SqliteConnection(connectionString);
         conn.Open();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = $"PRAGMA busy_timeout = {_busyTimeoutMs}; PRAGMA foreign_keys = ON;";

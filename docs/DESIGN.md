@@ -231,6 +231,17 @@ Three independently built and deployed components:
      timer keys off `last_seen`, so a recurring condition (e.g. an ongoing
      failed-logon burst) stays live and resolves when it goes quiet — no
      manual acknowledgement needed for transient noise. `null`/`0` = never.
+  9. *Server disk rules*: the Hyveman server's own data volume drops below a
+     free-space percentage (`minFreePct`) or below what the next backup
+     snapshot needs (§9). Threshold-style; not host-scoped. A full data
+     volume silently stops ingest *and* alerting (alerts and the
+     notification outbox are rows in the same database), so the warning
+     must come while the server can still write. Seeded enabled
+     (`rul_seed_server_disk`, 10 %), routed like the seeded agent-silent rule.
+- **Delayed events:** event and logon alerts carry the event's own timestamp;
+  one evaluated more than 10 minutes after it occurred (an agent draining its
+  spool after an outage) still alerts but is titled "(delayed)" with the lag
+  in the detail, so a replayed logon is never mistaken for a live one.
 - **Behaviors:** deduplication window, escalation levels (info/warn/critical),
   per-rule cooldown, maintenance windows (per host), ack/silence from UI.
 - **Notification channels (per decision):**
@@ -450,7 +461,16 @@ an existing user (`docs/MULTI-USER.md`). Details:
   `.db`/`-wal`/`-shm` files is **not** safe (WAL mode, torn copies, no VSS
   writer) — the existing VM/file backup schedule therefore sweeps up the
   snapshot folder instead of the live DB.
-- **Retention ladder:** 7 daily / 4 weekly / 12 monthly.
+- **Retention ladder:** 7 daily / 4 weekly / 12 monthly — over *complete*
+  snapshots only (header page count × page size = file length); truncated
+  files from failed runs are deleted, never kept in a good snapshot's slot.
+- **Disk safety:** a full data volume stops ingest and alerting, so the
+  backup job must never be what fills it. A snapshot is only started when
+  the volume has the live DB + WAL + max(1 GiB, 10 %) free, a failed one is
+  deleted, and after the ladder the oldest snapshots are trimmed (never the
+  newest) until the next one fits with a margin to spare. On a small volume this keeps fewer copies
+  instead of failing every night. Backup/prune run even when the other
+  maintenance steps fail.
 - **Snapshots are not separately encrypted.** iDRAC credentials and other
   secrets in the snapshot are **already ciphertext** via §7's live-DB
   encryption (AES-GCM with the server key K kept in the data directory), and

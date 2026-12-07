@@ -187,4 +187,6 @@ public sealed class ThrowingEvaluator : IAlertEvaluator
     public Task AutoResolveDueAsync(DateTimeOffset at, CancellationToken ct) => Task.CompletedTask;
 
     public Task ReconcileAsync(CancellationToken ct) => Task.CompletedTask;
+
+    public Task OnServerDiskAsync(ServerDiskStatus status, DateTimeOffset at, CancellationToken ct) => Task.CompletedTask;
 }

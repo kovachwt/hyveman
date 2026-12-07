@@ -114,18 +114,27 @@ Rebuild + restart cycle (no sudo anywhere):
 
 ```bash
 dotnet build Hyveman.Api.sln
-# sync the build output into the run dir the unit executes:
-cp -a hyveman-api/src/Hyveman.Api/bin/Debug/net10.0/. run/api/
-systemctl --user restart hyveman-api
+# stage the build next to the run dir, then swap it in while the unit is stopped:
+rm -rf run/api.new run/api.prev
+cp -a hyveman-api/src/Hyveman.Api/bin/Debug/net10.0 run/api.new
+systemctl --user stop hyveman-api
+mv run/api run/api.prev && mv run/api.new run/api
+systemctl --user start hyveman-api
 systemctl --user status hyveman-api           # or: journalctl --user -u hyveman-api -f
 curl -s http://127.0.0.1:5080/health/live     # {"ok":true,...}
 ```
+
+Rollback = stop, `mv run/api run/api.bad && mv run/api.prev run/api`, start.
+Every restart also takes a `VACUUM INTO` snapshot on the first maintenance
+tick (the once-a-day marker is in memory) — minutes of disk I/O on a large
+DB, but it no longer blocks ingest.
 
 Layout:
 
 | Path | What lives there |
 |---|---|
-| `run/api/` | build output the unit executes (plain copy of `bin/Debug/net10.0`; stray leftovers like `web.config` are harmless) |
+| `run/api/` | build output the unit executes (a fresh copy of `bin/Debug/net10.0` per deploy) |
+| `run/api.prev/` | the previous deploy, kept for one-step rollback |
 | `data/api/` | `config.json`, `hyveman.db` (+WAL), `vault.key`, `logs/`, `backup/` |
 | `deploy/nginx/hyveman-linux-vm.conf` | nginx site: TLS termination + proxy to 5080 (system-level — edits need sudo, `nginx -t`, reload) |
 | `~/www/hyveman/current` | SPA release deployed by `tools/deploy-web.sh` (run `npm run build` first) |
@@ -136,9 +145,10 @@ Gotchas learned the hard way:
   `Restart=on-failure`, so killing the process by hand just makes systemd
   launch a fresh instance ~3 s later — a manual relaunch then races it for
   the 5080 port and dies with "address already in use".
-- **Sync `run/api/` before restarting.** Overwriting DLLs under a live
-  process makes its shutdown crash with `BadImageFormatException` (noisy,
-  harmless).
+- **Never copy over `run/api/` while the unit is running.** The live process
+  has those DLLs memory-mapped; overwriting them in place made its shutdown
+  crash (`BadImageFormatException`, and on 2026-12-07 a SIGSEGV mid-shutdown).
+  Stage into `run/api.new`, stop, swap directories, start — as above.
 - The API binds `http://127.0.0.1:5080` (loopback HTTP only); nginx
   terminates TLS for the public FQDN and proxies `/api`, `/register`,
   `/ingest/`, `/health`. Agent and browser traffic never touch the API

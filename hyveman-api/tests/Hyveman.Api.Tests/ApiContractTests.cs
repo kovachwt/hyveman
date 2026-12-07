@@ -708,6 +708,40 @@ public class AgentContractTests
     }
 
     [Fact]
+    public async Task WebApi_ServerDiskRule_SeededAndValidated()
+    {
+        var client = _fx.NewClient();
+        _fx.SeedSession(client);
+        var csrf = _fx.GetCsrfToken(await client.GetAsync("/api/v1/auth/session"));
+
+        // Migration V9 ships an enabled default rule.
+        var rules = await ReadJson(await client.GetAsync("/api/v1/rules"));
+        var seeded = rules.EnumerateArray()
+            .Single(r => r.GetProperty("id").GetString() == "rul_seed_server_disk");
+        Assert.Equal("server_disk", seeded.GetProperty("type").GetString());
+        Assert.True(seeded.GetProperty("enabled").GetBoolean());
+
+        async Task<HttpResponseMessage> CreateAsync(string match)
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, "/api/v1/rules");
+            req.Headers.Add("X-CSRF-Token", csrf);
+            req.Headers.Add("Origin", "http://localhost:5173");
+            req.Content = new StringContent(
+                $$"""{"name":"disk","type":"server_disk","severity":"warning","cooldownS":0,"enabled":true,"match":{{match}}}""",
+                Encoding.UTF8, "application/json");
+            return await client.SendAsync(req);
+        }
+
+        Assert.Equal(HttpStatusCode.OK, (await CreateAsync("""{"minFreePct":15}""")).StatusCode);
+        foreach (var bad in new[] { "{}", """{"minFreePct":0}""", """{"minFreePct":100}""", """{"minFreePct":"10"}""" })
+        {
+            var resp = await CreateAsync(bad);
+            Assert.Equal(HttpStatusCode.BadRequest, resp.StatusCode);
+            Assert.True((await ReadJson(resp)).GetProperty("errors").TryGetProperty("match.minFreePct", out _), bad);
+        }
+    }
+
+    [Fact]
     public async Task WebApi_VmReplicationRule_FiresOnDegradedReplication_AndResolves()
     {
         // End-to-end: a vm_replication rule created via the web API fires on

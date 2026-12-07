@@ -675,6 +675,23 @@ Rule types and their match documents:
   rules, `autoResolveAfterS` (seconds; `null`/absent = never) makes a live
   alert resolve itself once no new occurrence has arrived for that window —
   no manual acknowledgement required for transient logon noise.
+- `server_disk` — `minFreePct` (required, a percentage in (0, 100)). Not
+  scoped to a source or host: it watches the server's own data volume (the
+  volume holding the data directory). Fires when free space is below
+  `minFreePct` of the volume **or** below what the next backup snapshot
+  needs (live DB + WAL + margin, §9.5); resolves once both clear.
+  Threshold-style (fresh crossing fires, one live alert, cooldown applies
+  to re-fires). Maintenance windows do not suppress it. Migration V9 seeds
+  an enabled default (`rul_seed_server_disk`, `minFreePct: 10`, critical,
+  cooldown 3600 s) routed to the channels of the seeded agent-silent rule.
+
+**Delayed events.** `event` and `logon` alerts carry the event's own
+timestamp in the detail (`… at 2024-08-07 15:00:00Z`, UTC). An event whose
+timestamp is more than 10 minutes older than its evaluation is a backlog
+replay — an agent draining its spool after a server or network outage — not
+a live occurrence: it still alerts, but the title gains ` (delayed)` and the
+detail `, received 2d 16h late`, so the notification is not mistaken for
+something happening now.
 
 Alert actions are explicit:
 
@@ -893,7 +910,9 @@ The evaluator handles:
 - threshold crossings;
 - VM heartbeat transitions (OK→lost for running VMs, from Hyper-V facts);
 - VM replication health/state crossings (`vm_replication` rules, from the
-  Hyper-V Replica facts — threshold-style, never on `stale:true` facts); and
+  Hyper-V Replica facts — threshold-style, never on `stale:true` facts);
+- server data-volume free space (`server_disk` rules, from the §9.6
+  monitor — threshold-style); and
 - per-rule auto-resolve: a live alert of a rule with `autoResolveAfterS` set
   resolves once no new occurrence has arrived for that window (keys off
   `last_seen`, so bumps restart the timer); and
@@ -928,7 +947,7 @@ loaded through `ICredentialVault` and are never written to logs.
 
 ### 9.5 Retention and backup
 
-`MaintenanceService` performs:
+`MaintenanceService` performs, hourly:
 
 - event and metric retention purges;
 - FTS maintenance and incremental vacuum where appropriate;
@@ -936,10 +955,59 @@ loaded through `ICredentialVault` and are never written to logs.
 - the 7 daily / 4 weekly / 12 monthly snapshot ladder; and
 - cleanup of expired sessions and WebAuthn ceremony challenges.
 
+Each step runs in isolation: a failing retention or cleanup step (e.g.
+`SQLITE_FULL` on a full volume) never skips the backup step, whose prune is
+what frees space again. The backup step is attempted once per UTC day; it
+is retried on the next hourly tick only if it threw.
+
+A full data volume stops ingest **and** alerting (alerts and the
+notification outbox live in the same database), so the backup step must
+never be what fills it:
+
+- **Prune → snapshot → prune.** The first prune clears leftovers and makes
+  room; the second applies the ladder including the new snapshot and keeps
+  room for the next one.
+- **Space check before writing.** A snapshot is only started when the
+  backup volume has at least the live database + WAL size plus a margin of
+  max(1 GiB, 10 %) free; otherwise it is refused (logged as
+  `Backup snapshot FAILED: insufficient disk space …`) without writing.
+- **No partial files.** A snapshot that fails mid-write (typically
+  `SQLITE_FULL`) is deleted together with its rollback journal.
+- **Never blocks ingest.** The snapshot runs on its own non-pooled,
+  private-cache connection. The app's pooled connections share one SQLite
+  cache, and a `VACUUM INTO` on that cache holds it for the whole copy —
+  every other read and write in the process waits (minutes on a large DB;
+  agents time out and are reported silent). On a private connection plain
+  WAL semantics apply: the snapshot reads a consistent view while writes
+  continue.
+- **Complete snapshots only.** A snapshot counts only if its SQLite header
+  is valid and its page count × page size equals the file length. Anything
+  else is deleted on prune and can never take a ladder slot from a good
+  snapshot; orphaned `-journal` files are removed too.
+- **Ladder** (over complete snapshots): newest per day for 7 days, newest
+  per ISO week for weeks 2–5, newest per month for the 12 most recent
+  months beyond that. The newest complete snapshot is always kept.
+- **Space-aware trimming.** After the ladder, while the volume has less free
+  space than the next snapshot needs plus one more margin (headroom for the
+  day's database growth), the oldest kept snapshot is deleted — never the
+  newest. On a volume too small for the full ladder this keeps as many
+  recent snapshots as fit instead of failing nightly, and leaves the §9.6
+  monitor (which alerts below the snapshot need) quiet in normal operation.
+
 The live SQLite database, server key, configuration, and snapshot output remain
 under the single data directory specified by `DESIGN.md`. Snapshots retain the
 existing encrypted credential blobs; they are not independently re-encrypted
 in the MVP.
+
+### 9.6 Server disk monitor
+
+`ServerDiskMonitorService` probes the volume holding the data directory every
+5 minutes and evaluates `server_disk` rules (§7.3) against its free space and
+the next snapshot's requirement (§9.5). It warns while the server can still
+write — once the volume is full, neither the alert row nor its outbox entry
+can be persisted. Ticks that fall inside a backup run are skipped (no fire,
+no resolve): the snapshot being written transiently consumes the space it
+is measured against, and the post-backup prune restores the headroom.
 
 ---
 

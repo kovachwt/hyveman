@@ -7,7 +7,7 @@
 import { z } from 'zod';
 import type { RuleDto } from '@/api/generated/endpoints';
 
-export const RULE_TYPES = ['health', 'event', 'heartbeat', 'threshold', 'vm_heartbeat', 'vm_replication', 'logon'] as const;
+export const RULE_TYPES = ['health', 'event', 'heartbeat', 'threshold', 'vm_heartbeat', 'vm_replication', 'logon', 'server_disk'] as const;
 export const RULE_TYPE_LABELS: Record<(typeof RULE_TYPES)[number], string> = {
   health: 'Health state',
   event: 'Event match',
@@ -16,6 +16,7 @@ export const RULE_TYPE_LABELS: Record<(typeof RULE_TYPES)[number], string> = {
   vm_heartbeat: 'VM heartbeat lost',
   vm_replication: 'VM replication degraded',
   logon: 'User logon',
+  server_disk: 'Server disk space',
 };
 export const RULE_SEVERITIES = ['info', 'warning', 'critical'] as const;
 export const SOURCE_KINDS = ['windows-agent', 'linux-agent', 'syslog-feed'] as const;
@@ -74,6 +75,14 @@ export interface RuleFormValues {
   // logon
   logonOutcome: (typeof LOGON_OUTCOMES)[number];
   users: string;
+  // server_disk
+  minFreePct: number | '';
+}
+
+/** Rule types evaluated against the Hyveman server itself, not a source:
+ * the source-kind scope does not apply to them. */
+export function isServerRule(type: RuleFormValues['type']): boolean {
+  return type === 'server_disk';
 }
 
 export function emptyRuleForm(): RuleFormValues {
@@ -101,6 +110,7 @@ export function emptyRuleForm(): RuleFormValues {
     value: '',
     logonOutcome: 'failure',
     users: '',
+    minFreePct: 10,
   };
 }
 
@@ -133,6 +143,7 @@ export const ruleFormSchema = z
     value: intOrEmpty,
     logonOutcome: z.enum(LOGON_OUTCOMES),
     users: z.string().trim(),
+    minFreePct: z.union([z.number(), z.literal('')]),
   })
   .superRefine((v, ctx) => {
     if (v.type === 'health' && v.componentTypes.length === 0) {
@@ -148,6 +159,9 @@ export const ruleFormSchema = z
     if (v.type === 'threshold') {
       if (!v.metric) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['metric'], message: 'Metric is required.' });
       if (v.value === '') ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['value'], message: 'Threshold value is required.' });
+    }
+    if (v.type === 'server_disk' && (v.minFreePct === '' || v.minFreePct <= 0 || v.minFreePct >= 100)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['minFreePct'], message: 'Enter a percentage between 0 and 100.' });
     }
     if (v.type === 'vm_replication' && v.replicationHealths.length === 0 && v.replicationStates.length === 0) {
       ctx.addIssue({
@@ -179,7 +193,7 @@ export function parseUsers(raw: string): string[] | null {
 /** Form values -> typed match document (only the fields for the rule type). */
 export function ruleFormToMatch(values: RuleFormValuesValidated): Record<string, unknown> {
   const match: Record<string, unknown> = {};
-  if (values.sourceKinds.length > 0) match.sourceKinds = values.sourceKinds;
+  if (values.sourceKinds.length > 0 && !isServerRule(values.type)) match.sourceKinds = values.sourceKinds;
   switch (values.type) {
     case 'health':
       match.componentTypes = values.componentTypes;
@@ -217,6 +231,9 @@ export function ruleFormToMatch(values: RuleFormValuesValidated): Record<string,
       if (users) match.users = users;
       break;
     }
+    case 'server_disk':
+      match.minFreePct = Number(values.minFreePct);
+      break;
   }
   return match;
 }
@@ -270,6 +287,7 @@ export function ruleToForm(rule: RuleDto): RuleFormValues {
       ? (m.outcome as RuleFormValues['logonOutcome'])
       : 'failure',
     users: Array.isArray(m.users) ? (m.users as unknown[]).filter((x): x is string => typeof x === 'string').join(', ') : '',
+    minFreePct: num('minFreePct') === '' ? 10 : num('minFreePct'),
   };
 }
 
@@ -314,6 +332,8 @@ export function ruleSummary(rule: Pick<RuleDto, 'type' | 'match'>): string {
         : 'any user';
       return `Logon: ${outcome} for ${users}`;
     }
+    case 'server_disk':
+      return `Server disk: under ${m.minFreePct ?? 10}% free, or no room for the next backup`;
     default:
       return rule.type ?? 'unknown';
   }

@@ -15,6 +15,7 @@ public sealed class MaintenanceJob(
     IMaintenanceWindowStore windows,
     ISettingsStore settings,
     IClock clock,
+    BackupActivity backupActivity,
     ILogger<MaintenanceJob> log) : IMaintenanceJob
 {
     public async Task RunRetentionAsync(DateTimeOffset now, CancellationToken ct)
@@ -32,8 +33,46 @@ public sealed class MaintenanceJob(
                 purgedEvents, purgedMetrics, purgedSnapshots);
     }
 
+    /// <summary>One maintenance tick (API.md §9.5). Each step is isolated: a
+    /// failing retention or cleanup step (e.g. SQLITE_FULL on a full volume)
+    /// must not skip the backup step, whose prune is what frees space again.
+    /// Returns true when the backup step was due and ran to completion
+    /// (a refused or failed snapshot still counts — it is retried the next
+    /// day, not hourly); false lets the caller retry next tick.</summary>
+    public async Task<bool> RunTickAsync(DateTimeOffset now, bool backupDue, CancellationToken ct)
+    {
+        await RunStepAsync("retention", () => RunRetentionAsync(now, ct), ct);
+        await RunStepAsync("cleanup", () => RunCleanupAsync(now, ct), ct);
+        return backupDue && await RunStepAsync("backup", () => RunBackupAsync(now, ct), ct);
+    }
+
+    private async Task<bool> RunStepAsync(string step, Func<Task> run, CancellationToken ct)
+    {
+        try
+        {
+            await run();
+            return true;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            log.LogError(ex, "Maintenance step {step} failed", step);
+            return false;
+        }
+    }
+
     public async Task RunBackupAsync(DateTimeOffset now, CancellationToken ct)
     {
+        // Prune first: clears truncated leftovers and makes room so the
+        // snapshot fits; prune again after: applies the ladder with the new
+        // snapshot and keeps room for the next one. Flagged in progress so
+        // the disk monitor does not mistake the snapshot being written for
+        // a volume running out of space.
+        using var running = backupActivity.Begin();
+        await backups.PruneAsync(now, ct);
         var result = await backups.CreateSnapshotAsync(now, ct);
         if (result.Ok)
             log.LogInformation("Backup snapshot written: {path} ({size} bytes)", result.Path, result.SizeBytes);
@@ -62,6 +101,31 @@ public sealed class MaintenanceJob(
         {
             return new Hyveman.Contracts.RetentionSettingsDto();
         }
+    }
+}
+
+/// <summary>Server data-volume monitor (API.md §9.6): probes the free space
+/// of the volume holding the data directory and evaluates server_disk rules
+/// against it and against the next backup snapshot's size. A full data
+/// volume stops ingest and alerting outright, so the warning has to come
+/// before that point. The hosted wrapper ticks this periodically.</summary>
+public sealed class ServerDiskMonitor(
+    IDiskSpaceProbe disk,
+    IBackupStore backups,
+    IAlertEvaluator evaluator,
+    IClock clock,
+    BackupActivity backupActivity,
+    string dataDirectory)
+{
+    public async Task RunOnceAsync(CancellationToken ct)
+    {
+        // Mid-backup the volume is transiently short by the snapshot being
+        // written; the post-backup prune restores the headroom. Skip (no
+        // fire, no resolve) until it has.
+        if (backupActivity.InProgress) return;
+        if (disk.Probe(dataDirectory) is not { } space) return;
+        var status = new ServerDiskStatus(dataDirectory, space.TotalBytes, space.FreeBytes, backups.RequiredSnapshotBytes());
+        await evaluator.OnServerDiskAsync(status, clock.UtcNow, ct);
     }
 }
 

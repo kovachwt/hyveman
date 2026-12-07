@@ -16,6 +16,7 @@ public static class Migrations
         (6, V6),
         (7, V7),
         (8, V8),
+        (9, V9),
     ];
 
     private const string V1 = """
@@ -463,5 +464,20 @@ public static class Migrations
 
         DROP TABLE web_sessions;
         ALTER TABLE web_sessions_v8 RENAME TO web_sessions;
+        """;
+
+    private const string V9 = """
+        -- Default server-disk rule (DESIGN §4.4 rule type 9). A full data
+        -- volume stops ingest *and* alerting, silently — so this ships
+        -- enabled, and is routed to the same channels as the seeded
+        -- agent-silent rule (the other "monitoring itself is broken" alert).
+        -- Operator-editable in the UI like any rule.
+        INSERT INTO rules(id, name, type, match_json, severity, cooldown_s, enabled, created_at, updated_at)
+        VALUES ('rul_seed_server_disk', 'Server disk space', 'server_disk',
+                '{"minFreePct":10}', 'critical', 3600, 1,
+                '2026-12-07T00:00:00.0000000Z', '2026-12-07T00:00:00.0000000Z');
+        INSERT INTO rule_channels(rule_id, channel_id)
+            SELECT 'rul_seed_server_disk', channel_id FROM rule_channels
+            WHERE rule_id = 'rul_seed_agent_silent';
         """;
 }

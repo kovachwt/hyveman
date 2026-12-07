@@ -51,8 +51,11 @@ public sealed class AlertEvaluatorService(
                 var title = item.EventId is { } eid
                     ? $"Event {eid} on {item.Channel ?? "unknown channel"}"
                     : $"Event on {item.Channel ?? "unknown channel"}";
-                await FireAsync(rule, host?.Id, sourceId, fingerprint, title,
-                    Truncate(item.Message, 200), at, bump: true, ct);
+                var message = Truncate(item.Message, 200);
+                var when = OccurredText(item.Time, at);
+                var detail = message.Length > 0 ? $"{message} ({when})" : $"Occurred {when}";
+                await FireAsync(rule, host?.Id, sourceId, fingerprint, DelayedTitle(title, item.Time, at),
+                    detail, at, bump: true, ct);
             }
         }
     }
@@ -65,7 +68,9 @@ public sealed class AlertEvaluatorService(
     /// DWM-x/UMFD-x internal console-session accounts (4624 noise on hosts)
     /// are ignored for any-user rules; a rule that explicitly lists one still
     /// matches. Event-style semantics: fire and bump per occurrence with the
-    /// rule's cooldown; no resolution phase.</summary>
+    /// rule's cooldown; no resolution phase. The detail carries the logon's
+    /// own timestamp; a backlog replay older than LateEventThreshold is
+    /// titled "(delayed)" so it is not mistaken for a logon happening now.</summary>
     public async Task OnLogonEventsAsync(string sourceId, IReadOnlyList<ValidatedLogItem> items, CancellationToken ct)
     {
         var ruleList = (await rules.ListAsync(ct)).Where(r => r.Enabled && r.Type == RuleTypes.Logon).ToList();
@@ -104,7 +109,8 @@ public sealed class AlertEvaluatorService(
                 var detail = info.LogonType is { } lt
                     ? $"{user} on {source.Name} (logon type {lt})"
                     : $"{user} on {source.Name}";
-                await FireAsync(rule, host?.Id, sourceId, fingerprint, title, detail, at, bump: true, ct);
+                detail += $" {OccurredText(item.Time, at)}";
+                await FireAsync(rule, host?.Id, sourceId, fingerprint, DelayedTitle(title, item.Time, at), detail, at, bump: true, ct);
             }
         }
     }
@@ -369,6 +375,40 @@ public sealed class AlertEvaluatorService(
         }
     }
 
+    /// <summary>Server disk rules (DESIGN §4.4 type 9): fires when the data
+    /// volume's free space is below the rule's minFreePct, or below what the
+    /// next backup snapshot needs (a snapshot that does not fit is refused —
+    /// and a volume that fills up stops ingest and alerting outright).
+    /// Threshold-style: fires on a fresh crossing, resolves once both
+    /// conditions clear. Not host-scoped, so maintenance windows do not
+    /// suppress it.</summary>
+    public async Task OnServerDiskAsync(ServerDiskStatus status, DateTimeOffset at, CancellationToken ct)
+    {
+        var ruleList = (await rules.ListAsync(ct)).Where(r => r.Enabled && r.Type == RuleTypes.ServerDisk).ToList();
+        foreach (var rule in ruleList)
+        {
+            var match = RuleMatch.ParseServerDisk(rule.MatchJson);
+            if (match is null) continue;
+            var belowPct = status.FreePct < match.MinFreePct;
+            var noBackupRoom = status.FreeBytes < status.SnapshotNeedBytes;
+            var crossing = belowPct || noBackupRoom;
+            var live = await alerts.FindLiveAsync(AlertKey(rule, null, null, ServerDiskFingerprint), ct);
+            if (crossing && live is null)
+            {
+                var reasons = new List<string>();
+                if (belowPct) reasons.Add($"below the {match.MinFreePct:0.#}% threshold");
+                if (noBackupRoom) reasons.Add($"the next backup needs {FormatBytes(status.SnapshotNeedBytes)}");
+                var detail = $"{FormatBytes(status.FreeBytes)} free of {FormatBytes(status.TotalBytes)} ({status.FreePct:0.#}%) "
+                    + $"on the data volume ({status.Path}): {string.Join("; ", reasons)}";
+                await FireAsync(rule, null, null, ServerDiskFingerprint, "Server disk space low", detail, at, bump: true, ct);
+            }
+            else if (!crossing && live is not null)
+            {
+                await ResolveAsync(rule, null, null, ServerDiskFingerprint, at, ct);
+            }
+        }
+    }
+
     /// <summary>Per-rule auto-resolve pass (API.md §9.3, DESIGN §4.4): event
     /// and logon rules are fire-and-bump by design — they have no natural
     /// resolution — so a rule can opt into a timeout: a live alert resolves
@@ -540,6 +580,38 @@ public sealed class AlertEvaluatorService(
     /// keys for the same condition (DEFECTS.md D8).</summary>
     private const string HeartbeatSilentFingerprint = "heartbeat:silent";
 
+    private const string ServerDiskFingerprint = "serverdisk:data";
+
+    /// <summary>An event whose own timestamp is older than this at evaluation
+    /// time is a backlog replay (agent spool drained after a server or network
+    /// outage), not a live occurrence. It still alerts — a logon that happened
+    /// during an outage is still worth knowing about — but is marked delayed
+    /// so the notification is not mistaken for something happening now.
+    /// Generous enough to absorb normal batching and modest agent clock skew.</summary>
+    internal static readonly TimeSpan LateEventThreshold = TimeSpan.FromMinutes(10);
+
+    private static bool IsLate(DateTimeOffset occurred, DateTimeOffset at) => at - occurred > LateEventThreshold;
+
+    private static string DelayedTitle(string title, DateTimeOffset occurred, DateTimeOffset at)
+        => IsLate(occurred, at) ? $"{title} (delayed)" : title;
+
+    /// <summary>"at 2024-08-07 15:00:00Z", plus ", received 2d 16h late" for
+    /// a backlog replay (always UTC: the server does not know the reader's
+    /// time zone).</summary>
+    private static string OccurredText(DateTimeOffset occurred, DateTimeOffset at)
+    {
+        var when = $"at {occurred.UtcDateTime:yyyy-MM-dd HH:mm:ss}Z";
+        if (!IsLate(occurred, at)) return when;
+        var lag = at - occurred;
+        var late = lag.TotalDays >= 1 ? $"{(int)lag.TotalDays}d {lag.Hours}h"
+            : lag.TotalHours >= 1 ? $"{(int)lag.TotalHours}h {lag.Minutes}m"
+            : $"{(int)lag.TotalMinutes}m";
+        return $"{when}, received {late} late";
+    }
+
+    private static string FormatBytes(long bytes)
+        => bytes >= 1L << 30 ? $"{bytes / (double)(1L << 30):0.0} GiB" : $"{bytes / (double)(1L << 20):0} MiB";
+
     /// <summary>Stable alert key: rule|host|-|source|-|fingerprint. Single
     /// construction site so heartbeat, threshold and reconcile paths cannot
     /// drift apart (DEFECTS.md D8).</summary>
@@ -604,6 +676,7 @@ public sealed class RuleMatch
     public List<int> LogonTypes { get; } = [];
     public List<string> ReplicationHealths { get; } = [];
     public List<string> ReplicationStates { get; } = [];
+    public double MinFreePct { get; private set; } = 10;
 
     public static RuleMatch? ParseEvent(string json) => Parse(json, m =>
     {
@@ -668,6 +741,11 @@ public sealed class RuleMatch
         if (types is JsonArray arr)
             m.LogonTypes.AddRange(arr.Select(x => x is JsonValue v && v.TryGetValue<int>(out var i) ? i : (int?)null)
                 .Where(i => i is not null).Select(i => i!.Value));
+    });
+
+    public static RuleMatch? ParseServerDisk(string json) => Parse(json, m =>
+    {
+        m.MinFreePct = ReadDouble(m, json, "minFreePct") ?? 10;
     });
 
     /// <summary>vm_replication crossing test: health ∈ healths (when set) AND

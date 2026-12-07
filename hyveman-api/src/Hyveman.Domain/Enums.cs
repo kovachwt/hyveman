@@ -80,8 +80,9 @@ public static class RuleTypes
     public const string VmHeartbeat = "vm_heartbeat";
     public const string VmReplication = "vm_replication";
     public const string Logon = "logon";
+    public const string ServerDisk = "server_disk";
 
-    public static readonly string[] Known = [Health, Event, Heartbeat, Threshold, VmHeartbeat, VmReplication, Logon];
+    public static readonly string[] Known = [Health, Event, Heartbeat, Threshold, VmHeartbeat, VmReplication, Logon, ServerDisk];
 }
 
 /// <summary>Logon-rule outcomes (DESIGN §4.4 type 6): the curated Security

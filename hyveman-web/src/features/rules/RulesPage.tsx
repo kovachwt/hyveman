@@ -49,6 +49,7 @@ import {
   COMPONENT_TYPES,
   emptyRuleForm,
   HEALTH_STATES,
+  isServerRule,
   LOGON_OUTCOME_LABELS,
   LOGON_OUTCOMES,
   REPLICATION_HEALTHS,
@@ -280,33 +281,35 @@ export default function RulesPage() {
               />
             </Stack>
 
-            <Controller
-              name="sourceKinds"
-              control={control}
-              render={({ field }) => (
-                <FormControl fullWidth margin="dense">
-                  <InputLabel>Source kinds (optional scope)</InputLabel>
-                  <Select
-                    label="Source kinds (optional scope)"
-                    multiple
-                    value={field.value}
-                    onChange={(e) => field.onChange(e.target.value)}
-                    disabled={busy}
-                    renderValue={(selected) => (
-                      <Stack direction="row" spacing={0.5} flexWrap="wrap">
-                        {(selected as string[]).map((s) => (
-                          <Chip key={s} label={s} size="small" />
-                        ))}
-                      </Stack>
-                    )}
-                  >
-                    {SOURCE_KINDS.map((k) => (
-                      <MenuItem key={k} value={k}>{k}</MenuItem>
-                    ))}
-                  </Select>
-                </FormControl>
-              )}
-            />
+            {isServerRule(type) ? null : (
+              <Controller
+                name="sourceKinds"
+                control={control}
+                render={({ field }) => (
+                  <FormControl fullWidth margin="dense">
+                    <InputLabel>Source kinds (optional scope)</InputLabel>
+                    <Select
+                      label="Source kinds (optional scope)"
+                      multiple
+                      value={field.value}
+                      onChange={(e) => field.onChange(e.target.value)}
+                      disabled={busy}
+                      renderValue={(selected) => (
+                        <Stack direction="row" spacing={0.5} flexWrap="wrap">
+                          {(selected as string[]).map((s) => (
+                            <Chip key={s} label={s} size="small" />
+                          ))}
+                        </Stack>
+                      )}
+                    >
+                      {SOURCE_KINDS.map((k) => (
+                        <MenuItem key={k} value={k}>{k}</MenuItem>
+                      ))}
+                    </Select>
+                  </FormControl>
+                )}
+              />
+            )}
 
             <Controller
               name="channelIds"
@@ -609,6 +612,33 @@ export default function RulesPage() {
                       disabled={busy}
                       placeholder="admin, DOMAIN\jsmith"
                       helperText="Leave empty for any user. DWM-x / UMFD-x internal accounts are ignored when matching any user."
+                    />
+                  )}
+                />
+              </Stack>
+            ) : null}
+
+            {type === 'server_disk' ? (
+              <Stack spacing={1} sx={{ mt: 1 }}>
+                <Typography variant="body2" color="text.secondary">
+                  Watches the Hyveman server&apos;s own data volume. Fires when free space drops below this
+                  percentage, or below what the next nightly backup snapshot needs; resolves when both clear.
+                  A full data volume stops ingest and alerting entirely, so route this rule to a channel.
+                </Typography>
+                <Controller
+                  name="minFreePct"
+                  control={control}
+                  render={({ field, fieldState }) => (
+                    <TextField
+                      {...field}
+                      label="Minimum free space (%)"
+                      type="number"
+                      fullWidth
+                      margin="dense"
+                      onChange={(e) => field.onChange(e.target.value === '' ? '' : Number(e.target.value))}
+                      error={Boolean(fieldState.error)}
+                      helperText={fieldState.error?.message ?? 'Percentage of the data volume that must stay free.'}
+                      disabled={busy}
                     />
                   )}
                 />

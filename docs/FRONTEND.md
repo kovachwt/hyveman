@@ -456,7 +456,11 @@ Rule forms are type-specific:
   and resolve when replication returns to a non-matching state; and
 - user-logon rules expose an outcome (success/failure/lockout) and an
   optional comma-separated user list (empty = any user); the UI notes that
-  `DWM-x`/`UMFD-x` internal accounts are ignored for any-user rules.
+  `DWM-x`/`UMFD-x` internal accounts are ignored for any-user rules; and
+- server-disk rules expose a minimum free-space percentage for the Hyveman
+  server's own data volume (the rule also fires when the next backup
+  snapshot would not fit). They watch the server, not a source, so the
+  source-kind scope selector is hidden for them.
 
 Every form exposes a cooldown and an optional **auto-resolve after** field
 (seconds; blank or 0 = never): event/logon rules fire-and-bump without a
